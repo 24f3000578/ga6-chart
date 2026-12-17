@@ -1,0 +1,659 @@
+# Reproducible extraction (GA6 Q2, "The chart without a CSV")
+
+Agent: ga6-watcher (Python + Playwright headless Chromium), running unattended on a VM.
+
+1. Keep the GA6 exam page open in a signed-in browser context; poll the question's status every 30 s.
+2. When the question says "Open now", open the "Open your chart" link of question 2 in a new tab of the SAME
+   signed-in context (the link is personal and is never published).
+3. Collect every exact source of numbers on that page:
+   a. JSON responses the page loads over the network (and the page itself when it is JSON);
+   b. data held by chart libraries (Chart.js instances, ECharts options, Plotly traces, Highcharts series,
+      D3 __data__ bound to SVG elements);
+   c. data-* / aria-label / <title> attributes of SVG and DOM elements, and JSON inside <script> tags;
+   d. tooltip text that appears while hovering every point and sweeping the plot area left to right.
+4. Parse date codes (D01, D02, ...) and the revenue for each; convert to whole dollars (round half up).
+   The most complete exact source wins; other sources only fill missing codes. The assignment ID is the one
+   shown on the chart (visible text first, then data fields).
+5. Only if the ID or some date code is still missing, ask a vision LLM with the page text, the data found and a
+   screenshot (Gemini, falling back to AI Pipe).
+6. Write report.json = {"assignment": ID, "values": {"D01": int, ...}}, README.md and this file, commit all
+   three in ONE commit with the GitHub Git trees API, and submit
+   https://github.com/<owner>/<repo>/blob/<40-char commit sha>/report.json with "Submit and grade".
+
+This run: assignment 29255ff00ff2f76b2f274013, 6 date codes (D01..D06), source: none + gemini gemini-3.5-flash-lite (gaps), at 2026-12-17 20:15 UTC.
+
+The parsing code used (ga6_watcher/chart.py) follows.
+
+"""Read the assignment ID and the exact revenue per date code from the interactive chart page.
+
+Deterministic first, in this order of trust:
+  1. JSON the page loads over the network (or the page itself when it is JSON)
+  2. chart-library objects in the page (Chart.js, ECharts, Plotly, Highcharts, D3 bound __data__)
+  3. data-* / aria-label / <title> attributes on SVG and DOM elements, and JSON inside <script> tags
+  4. tooltips that appear while hovering every point and sweeping the plot area
+An LLM is only asked (solver.llm_extract) when none of these gives the ID and every date code.
+This file contains no sign-in details and is safe to publish as the extraction script.
+"""
+from __future__ import annotations
+
+import json
+import re
+import time
+from dataclasses import dataclass, field
+from decimal import ROUND_HALF_UP, Decimal, InvalidOperation
+from pathlib import Path
+
+CODE = re.compile(r"\bD(\d{1,3})\b")
+CODE_FULL = re.compile(r"^\s*D(\d{1,3})\s*$")
+NUM = re.compile(r"(?<![\w.])(-?\$?\s?-?\d{1,3}(?:,\d{3})+(?:\.\d+)?|-?\$?\s?-?\d+(?:\.\d+)?)(\s?[kKmM]\b)?")
+VALUE_KEYS = ("revenue", "rev", "value", "amount", "sales", "total", "usd", "dollars", "y", "v")
+LABEL_KEYS = ("date", "code", "day", "label", "x", "name", "key", "id", "d", "category")
+ID_KEYS = ("assignment", "assignmentid", "assignment_id", "chartid", "chart_id", "reportid", "assignmentcode")
+ID_TEXT = [
+    re.compile(r"assignment(?:\s*id)?\s*[:#=\-\u2013]\s*[\"']?([A-Za-z0-9][A-Za-z0-9_\-]{3,63})", re.I),
+    re.compile(r"assignment\s+([A-Z0-9][A-Z0-9_\-]{3,63})\b"),
+    re.compile(r"\b(?:chart|report)\s*id\s*[:#=]\s*[\"']?([A-Za-z0-9][A-Za-z0-9_\-]{3,63})", re.I),
+    re.compile(r"\bID\s*[:#=]\s*[\"']?([A-Za-z0-9][A-Za-z0-9_\-]{3,63})"),
+]
+ID_STOP = {"shown", "your", "the", "this", "here", "none", "null", "your-id", "undefined", "revenue", "chart"}
+
+
+# ------------------------------------------------------------------ small parsers
+def norm_code(s) -> str | None:
+    m = CODE_FULL.match(str(s)) if s is not None else None
+    if not m:
+        return None
+    n = m.group(1)
+    return "D" + (n.zfill(2) if len(n) < 2 else n)
+
+
+def to_dollars(v, cents: bool = False) -> int | None:
+    """Whole dollars (half up). Rejects booleans, k/M abbreviations and non-numbers."""
+    if isinstance(v, bool) or v is None:
+        return None
+    if isinstance(v, (int, float)):
+        d = Decimal(str(v))
+    else:
+        s = str(v).strip()
+        if re.search(r"\d\s?[kKmMbB]\b", s):
+            return None  # abbreviated, not exact
+        s = s.replace("$", "").replace(",", "").replace("USD", "").replace("\u2009", "").strip()
+        try:
+            d = Decimal(s)
+        except InvalidOperation:
+            return None
+    if cents:
+        d = d / 100
+    return int(d.quantize(Decimal("1"), rounding=ROUND_HALF_UP))
+
+
+def good_id(s) -> str | None:
+    if not isinstance(s, str):
+        return None
+    s = s.strip().strip("\"'.,;")
+    if not re.fullmatch(r"[A-Za-z0-9][A-Za-z0-9_\-]{3,63}", s) or s.lower() in ID_STOP:
+        return None
+    if CODE_FULL.match(s):
+        return None
+    if not (re.search(r"\d", s) or "-" in s):
+        return None
+    return s
+
+
+def find_id_in_text(text: str) -> str | None:
+    for rx in ID_TEXT:
+        for m in rx.finditer(text or ""):
+            g = good_id(m.group(1))
+            if g:
+                return g
+    return None
+
+
+def _numbers(s: str, skip_code: str | None = None) -> list[tuple[int, int, bool]]:
+    """(dollars, position, had_dollar_sign) for exact numbers in s, ignoring the date code itself."""
+    out = []
+    for m in NUM.finditer(s):
+        raw, suffix = m.group(1), m.group(2)
+        if suffix:
+            continue
+        start = m.start()
+        if start > 0 and s[start - 1] in "Dd" and skip_code:
+            continue
+        val = to_dollars(raw)
+        if val is None:
+            continue
+        out.append((val, start, "$" in raw))
+    return out
+
+
+def pair_from_text(s: str) -> tuple[str, int] | None:
+    """'D07 · Revenue: $12,345' -> ('D07', 12345). Needs exactly one date code."""
+    codes = {norm_code("D" + m.group(1)) for m in CODE.finditer(s or "")}
+    if len(codes) != 1:
+        return None
+    code = codes.pop()
+    body = CODE.sub(" ", s)
+    nums = _numbers(body, code)
+    if not nums:
+        return None
+    low = body.lower()
+    rv = low.find("revenue")
+    if rv >= 0:
+        after = [n for n in nums if n[1] > rv]
+        if after:
+            return code, after[0][0]
+    dollar = [n for n in nums if n[2]]
+    if len(dollar) == 1:
+        return code, dollar[0][0]
+    if len(nums) == 1:
+        return code, nums[0][0]
+    return None
+
+
+# ------------------------------------------------------------------ JSON walking
+def _pick_value(rec: dict):
+    keys = {k.lower(): k for k in rec}
+    for want in VALUE_KEYS:
+        for lk, k in keys.items():
+            if lk == want or (len(want) > 2 and want in lk):
+                cents = "cent" in lk
+                val = to_dollars(rec[k], cents=cents)
+                if val is not None:
+                    return val
+    return None
+
+
+def _pick_code(rec: dict):
+    for k, v in rec.items():
+        if isinstance(v, str) and norm_code(v):
+            if k.lower() in LABEL_KEYS or True:
+                return norm_code(v)
+    return None
+
+
+def values_from_json(obj) -> dict[str, int]:
+    """Find the biggest {date code: dollars} mapping anywhere inside a JSON value."""
+    best: dict[str, int] = {}
+
+    def consider(cand: dict):
+        nonlocal best
+        if len(cand) > len(best):
+            best = dict(cand)
+
+    def walk(o, depth=0):
+        if depth > 12:
+            return
+        if isinstance(o, dict):
+            # a) {"D01": 123, ...} or {"D01": {"revenue": 123}}
+            direct = {}
+            for k, v in o.items():
+                c = norm_code(k)
+                if not c:
+                    continue
+                val = to_dollars(v) if not isinstance(v, dict) else _pick_value(v)
+                if val is not None:
+                    direct[c] = val
+            consider(direct)
+            # c) parallel arrays: labels/x/dates + data/values/y (Chart.js, Plotly)
+            labels = None
+            for lk in ("labels", "x", "dates", "codes", "categories", "data_labels"):
+                arr = o.get(lk)
+                if isinstance(arr, list) and arr and all(norm_code(a) for a in arr if a is not None):
+                    labels = [norm_code(a) for a in arr]
+                    break
+            if labels:
+                series = []
+                for vk in ("data", "values", "y", "revenue", "series"):
+                    arr = o.get(vk)
+                    if isinstance(arr, list) and len(arr) == len(labels) and all(
+                            isinstance(x, (int, float, str)) for x in arr):
+                        series.append((vk, arr))
+                for ds_key in ("datasets", "series", "traces"):
+                    for ds in o.get(ds_key) or []:
+                        if isinstance(ds, dict) and isinstance(ds.get("data"), list) and len(ds["data"]) == len(labels):
+                            series.append((str(ds.get("label") or ds.get("name") or ""), ds["data"]))
+                series.sort(key=lambda s: 0 if "revenue" in s[0].lower() else 1)
+                for _, arr in series:
+                    cand = {c: to_dollars(v if not isinstance(v, dict) else v.get("y")) for c, v in zip(labels, arr)}
+                    cand = {c: v for c, v in cand.items() if c and v is not None}
+                    if cand:
+                        consider(cand)
+                        break
+            for v in o.values():
+                walk(v, depth + 1)
+        elif isinstance(o, list):
+            # b) [{"date": "D01", "revenue": 123}, ...]
+            recs = {}
+            for item in o:
+                if isinstance(item, dict):
+                    c = _pick_code(item)
+                    val = _pick_value(item) if c else None
+                    if c and val is not None:
+                        recs[c] = val
+                elif isinstance(item, list) and len(item) >= 2 and norm_code(item[0]):
+                    val = to_dollars(item[1])
+                    if val is not None:
+                        recs[norm_code(item[0])] = val
+            consider(recs)
+            for v in o:
+                walk(v, depth + 1)
+
+    walk(obj)
+    return best
+
+
+def id_from_json(obj) -> str | None:
+    found = []
+
+    def walk(o, depth=0):
+        if depth > 12:
+            return
+        if isinstance(o, dict):
+            for k, v in o.items():
+                if k.lower().replace("-", "") in ID_KEYS and good_id(v if isinstance(v, str) else str(v)):
+                    found.append(good_id(v if isinstance(v, str) else str(v)))
+                walk(v, depth + 1)
+        elif isinstance(o, list):
+            for v in o:
+                walk(v, depth + 1)
+
+    walk(obj)
+    return found[0] if found else None
+
+
+def json_blocks(text: str, limit: int = 200) -> list:
+    """Parse JSON objects/arrays embedded in script or HTML text."""
+    out, n = [], 0
+    for m in re.finditer(r"[\[{]", text or ""):
+        if n >= limit:
+            break
+        start = m.start()
+        depth, i, instr, esc = 0, start, False, False
+        while i < len(text) and i - start < 400_000:
+            ch = text[i]
+            if instr:
+                if esc:
+                    esc = False
+                elif ch == "\\":
+                    esc = True
+                elif ch == '"':
+                    instr = False
+            elif ch == '"':
+                instr = True
+            elif ch in "[{":
+                depth += 1
+            elif ch in "]}":
+                depth -= 1
+                if depth == 0:
+                    break
+            i += 1
+        chunk = text[start:i + 1]
+        if len(chunk) > 20 and ("D0" in chunk or "D1" in chunk or "ssignment" in chunk):
+            try:
+                out.append(json.loads(chunk))
+                n += 1
+            except Exception:
+                pass
+    return out
+
+
+def values_from_js_text(text: str) -> dict[str, int]:
+    """Object literals that are not strict JSON: {date:'D01', revenue: 12345.6}."""
+    out = {}
+    rx = re.compile(r"[\"']?(D\d{1,3})[\"']?\s*[,:]\s*[^{}\[\]]{0,80}?(?:revenue|value|amount|y)[\"']?\s*:\s*"
+                    r"(-?\d+(?:\.\d+)?)", re.I)
+    for m in rx.finditer(text or ""):
+        c, v = norm_code(m.group(1)), to_dollars(m.group(2))
+        if c and v is not None:
+            out[c] = v
+    rx2 = re.compile(r"[\"'](D\d{1,3})[\"']\s*:\s*(-?\d+(?:\.\d+)?)\s*[,}]")
+    if len(out) < 2:
+        for m in rx2.finditer(text or ""):
+            c, v = norm_code(m.group(1)), to_dollars(m.group(2))
+            if c and v is not None:
+                out[c] = v
+    return out
+
+
+# ------------------------------------------------------------------ attributes and tooltips
+def values_from_attrs(elements: list[dict]) -> dict[str, int]:
+    """elements: [{"attrs": {...}, "title": str}] from the page (data-*, aria-label, <title>)."""
+    out = {}
+    for el in elements:
+        attrs = {k.lower(): str(v) for k, v in (el.get("attrs") or {}).items()}
+        code = None
+        for k, v in attrs.items():
+            if norm_code(v):
+                code = norm_code(v)
+                break
+        if code:
+            val = None
+            for want in VALUE_KEYS:
+                for k, v in attrs.items():
+                    name = k.replace("data-", "")
+                    if name == want or (len(want) > 2 and want in name):
+                        val = to_dollars(v, cents="cent" in name)
+                        if val is not None:
+                            break
+                if val is not None:
+                    break
+            if val is not None:
+                out[code] = val
+                continue
+        for txt in [attrs.get("aria-label", ""), el.get("title") or "", attrs.get("data-tooltip", ""),
+                    attrs.get("data-tip", ""), attrs.get("title", "")]:
+            p = pair_from_text(txt)
+            if p:
+                out.setdefault(p[0], p[1])
+                break
+    return out
+
+
+def values_from_tooltips(snippets: list[str]) -> dict[str, int]:
+    votes: dict[str, dict[int, int]] = {}
+    for s in snippets:
+        p = pair_from_text(s)
+        if not p:
+            for line in s.splitlines():  # several codes in one block: try line by line
+                p2 = pair_from_text(line)
+                if p2:
+                    votes.setdefault(p2[0], {}).setdefault(p2[1], 0)
+                    votes[p2[0]][p2[1]] += 1
+            continue
+        votes.setdefault(p[0], {}).setdefault(p[1], 0)
+        votes[p[0]][p[1]] += 1
+    return {c: max(v.items(), key=lambda kv: kv[1])[0] for c, v in votes.items()}
+
+
+def codes_in_text(text: str) -> set[str]:
+    return {norm_code("D" + m.group(1)) for m in CODE.finditer(text or "")}
+
+
+def code_key(c: str) -> int:
+    return int(c[1:])
+
+
+# ------------------------------------------------------------------ choosing
+@dataclass
+class Capture:
+    url_kind: str = "chart page"
+    main_json: object = None
+    responses: list = field(default_factory=list)   # [(url, parsed_json)]
+    html: str = ""
+    text: str = ""
+    scripts: str = ""
+    libs: list = field(default_factory=list)        # JSON-able objects from chart libraries / D3
+    elements: list = field(default_factory=list)    # attrs
+    tooltips: list = field(default_factory=list)
+    screenshot: bytes | None = None
+
+
+@dataclass
+class Result:
+    assignment: str | None
+    values: dict
+    source: str
+    expected: set = field(default_factory=set)
+    candidates: list = field(default_factory=list)  # [(source, values)]
+
+    @property
+    def complete(self) -> bool:
+        if not self.assignment or not self.values:
+            return False
+        return self.expected.issubset(self.values.keys()) if self.expected else len(self.values) >= 3
+
+    def report(self) -> dict:
+        return {"assignment": self.assignment,
+                "values": {k: int(self.values[k]) for k in sorted(self.values, key=code_key)}}
+
+
+def extract(cap: Capture) -> Result:
+    cands: list[tuple[str, dict]] = []
+    ids: list[tuple[str, str]] = []
+    jsons = ([("page", cap.main_json)] if cap.main_json is not None else []) + list(cap.responses)
+    for src, obj in jsons:
+        v = values_from_json(obj)
+        if v:
+            cands.append((f"network json", v))
+        i = id_from_json(obj)
+        if i:
+            ids.append(("network json", i))
+    for obj in cap.libs:
+        v = values_from_json(obj)
+        if v:
+            cands.append(("chart library data", v))
+        i = id_from_json(obj)
+        if i:
+            ids.append(("chart library data", i))
+    v = values_from_attrs(cap.elements)
+    if v:
+        cands.append(("element attributes", v))
+    for obj in json_blocks(cap.scripts):
+        v = values_from_json(obj)
+        if v:
+            cands.append(("script json", v))
+        i = id_from_json(obj)
+        if i:
+            ids.append(("script json", i))
+    v = values_from_js_text(cap.scripts)
+    if v:
+        cands.append(("script literal", v))
+    v = values_from_tooltips(cap.tooltips)
+    if v:
+        cands.append(("hover tooltips", v))
+    i = find_id_in_text(cap.text)
+    if i:
+        ids.insert(0, ("visible text", i))   # the ID *shown* on the chart wins
+    for e in cap.elements:
+        for val in (e.get("attrs") or {}).values():
+            if "ssignment" in str(val):
+                i = find_id_in_text(str(val))
+                if i:
+                    ids.append(("element attributes", i))
+
+    expected = set()
+    for _, vals in cands:
+        expected |= set(vals)
+    axis = codes_in_text(cap.text)
+    if len(axis) >= 3:
+        expected |= axis
+    # What a person sees in the tooltips is the ground truth: drop any source that contradicts it
+    # (obfuscated or decoy arrays in scripts/JSON), allowing 1 dollar for rounding.
+    seen = next((v for s, v in cands if s == "hover tooltips"), None)
+    if seen and len(seen) >= 2:
+        def agrees(vals):
+            shared = set(vals) & set(seen)
+            return all(abs(vals[c] - seen[c]) <= 1 for c in shared) and (len(shared) >= 1 or not vals)
+        dropped = [s for s, v in cands if not agrees(v)]
+        cands = [(s, v) for s, v in cands if agrees(v)]
+        if dropped:
+            cands.append(("rejected: " + ", ".join(dropped), {}))
+    # most complete source wins; earlier (more trusted) source wins ties
+    best_src, best = "", {}
+    for src, vals in cands:
+        if len(vals) > len(best):
+            best_src, best = src, dict(vals)
+    merged = dict(best)
+    for src, vals in cands:   # fill gaps from other sources, never overwrite
+        for c, x in vals.items():
+            merged.setdefault(c, x)
+    assignment = ids[0][1] if ids else None
+    return Result(assignment, merged, best_src or "none", expected, cands)
+
+
+# ------------------------------------------------------------------ browser side
+PROBE_JS = r"""
+() => {
+  const safe = (o, d=0) => { try { return JSON.parse(JSON.stringify(o, (k, v) =>
+      (typeof v === 'function' || (v && v.nodeType) || (k && k.startsWith('_') && k !== '__data__')) ? undefined : v)); }
+      catch (e) { return null; } };
+  const libs = [];
+  try { if (window.Chart) { const inst = window.Chart.instances || {};
+        for (const c of Object.values(inst)) libs.push(safe({labels: c.data.labels, datasets: c.data.datasets.map(d => ({label: d.label, data: d.data}))})); } } catch (e) {}
+  try { if (window.echarts) document.querySelectorAll('div, canvas').forEach(el => { const i = window.echarts.getInstanceByDom(el); if (i) libs.push(safe(i.getOption())); }); } catch (e) {}
+  try { document.querySelectorAll('.js-plotly-plot').forEach(el => libs.push(safe({traces: el.data}))); } catch (e) {}
+  try { if (window.Highcharts) window.Highcharts.charts.filter(Boolean).forEach(c => libs.push(safe(c.series.map(s => ({name: s.name, data: s.options.data, x: s.xData, y: s.yData, cats: s.xAxis && s.xAxis.categories}))))); } catch (e) {}
+  try { if (window.Chart || window.echarts || window.Plotly || window.Highcharts || window.d3 || window.vegaEmbed) libs.push({libs: Object.keys(window).filter(k => /chart|plot|data|vega/i.test(k)).slice(0, 30)}); } catch (e) {}
+  // D3 bound data
+  const d3data = [];
+  document.querySelectorAll('svg *').forEach(el => { if (el.__data__ !== undefined && d3data.length < 2000) d3data.push(safe(el.__data__)); });
+  if (d3data.length) libs.push(d3data);
+  // globals that look like chart data
+  for (const k of Object.keys(window)) { if (/^(data|chartData|series|points|values|DATA|__DATA__|chart|config|spec)$/i.test(k)) { const s = safe(window[k]); if (s) libs.push(s); } }
+  const elements = [];
+  document.querySelectorAll('body *').forEach(el => {
+    if (elements.length > 3000) return;
+    const attrs = {};
+    for (const a of el.attributes) if (/^(data-|aria-label|title$|id$|class$)/i.test(a.name)) attrs[a.name] = a.value.slice(0, 300);
+    const t = el.querySelector(':scope > title');
+    const has = Object.keys(attrs).some(k => k.startsWith('data-') || k === 'aria-label' || k === 'title');
+    if (has || t) elements.push({tag: el.tagName.toLowerCase(), attrs, title: t ? t.textContent.slice(0, 300) : ''});
+  });
+  const scripts = [...document.querySelectorAll('script')].map(s => s.textContent).join('\n;\n').slice(0, 1500000);
+  const svgText = [...document.querySelectorAll('svg text, svg tspan')].map(t => t.textContent).join('\n');
+  return {libs, elements, scripts, text: (document.body ? document.body.innerText : '') + '\n' + svgText};
+}
+"""
+
+VISIBLE_TEXT_JS = r"""
+() => {
+  const lines = new Set((document.body ? document.body.innerText : '').split('\n').map(s => s.trim()).filter(Boolean));
+  document.querySelectorAll('svg text, svg tspan, [role=tooltip], [class*=tooltip], [id*=tooltip], [class*=tip]').forEach(t => {
+    const st = getComputedStyle(t);
+    if (st.display === 'none' || st.visibility === 'hidden' || parseFloat(st.opacity || '1') === 0) return;
+    const s = (t.innerText || t.textContent || '').trim(); if (s) lines.add(s);
+  });
+  return [...lines];
+}
+"""
+
+TARGETS_JS = r"""
+() => {
+  const big = [...document.querySelectorAll('svg, canvas')].map(e => ({e, r: e.getBoundingClientRect()}))
+      .filter(o => o.r.width > 150 && o.r.height > 100).sort((a, b) => b.r.width * b.r.height - a.r.width * a.r.height);
+  if (big.length) big[0].e.scrollIntoView({block: 'center'});
+  const main = big.length ? big[0].e.getBoundingClientRect() : null;
+  const pts = [];
+  document.querySelectorAll('svg circle, svg rect, svg path, svg use, svg ellipse, svg polygon, [class*=point], [class*=dot], [class*=marker], [class*=bar], [data-date], [data-value], [data-code]').forEach(el => {
+    const r = el.getBoundingClientRect();
+    if (r.width === 0 && r.height === 0) return;
+    if (r.width > 60 && r.height > 60) return;   // backgrounds, lines and axes
+    pts.push([r.left + r.width / 2, r.top + r.height / 2]);
+  });
+  return {main: main ? [main.left, main.top, main.width, main.height] : null, pts: pts.slice(0, 600),
+          vw: window.innerWidth, vh: window.innerHeight};
+}
+"""
+
+
+NEW_BLOCKS_JS = r"""
+(base) => {
+  const old = new Set(base);
+  const out = [];
+  const els = [...document.querySelectorAll('body *')].filter(e => !['SCRIPT', 'STYLE'].includes(e.tagName));
+  for (const e of els) {
+    const st = getComputedStyle(e);
+    if (st.display === 'none' || st.visibility === 'hidden' || parseFloat(st.opacity || '1') === 0) continue;
+    const t = (e.innerText !== undefined ? e.innerText : e.textContent || '').trim();
+    if (!t || t.length > 300) continue;
+    if (t.split('\n').some(l => l.trim() && !old.has(l.trim()))) out.push(t);
+  }
+  // keep the largest block (the whole tooltip, including a date code that is also an axis label)
+  out.sort((a, b) => b.length - a.length);
+  return out.filter((t, i) => !out.slice(0, i).some(o => o.includes(t))).slice(0, 5);
+}
+"""
+
+
+def hover_sweep(page, max_moves: int = 2500, pause_ms: int = 60, full_sweep: bool = True) -> list[str]:
+    """Hover each point, then sweep the plot area only if codes are still missing.
+    Returns whole tooltip blocks that appeared while hovering."""
+    snippets: list[str] = []
+    try:
+        page.mouse.move(2, 2)
+        time.sleep(0.3)
+        page.evaluate(TARGETS_JS)
+        time.sleep(0.3)
+        t = page.evaluate(TARGETS_JS)  # positions after scrolling
+        base = page.evaluate(VISIBLE_TEXT_JS)
+        axis_codes = codes_in_text("\n".join(base))
+        seen: set[str] = set()
+
+        def visit(moves):
+            for x, y in moves:
+                if not (0 <= x < t["vw"] and 0 <= y < t["vh"]):
+                    continue
+                page.mouse.move(x, y)
+                page.wait_for_timeout(pause_ms)
+                for block in page.evaluate(NEW_BLOCKS_JS, base):
+                    if block not in seen:
+                        seen.add(block)
+                        snippets.append(block)
+
+        visit([tuple(p) for p in t["pts"]][:max_moves])
+        got = set(values_from_tooltips(snippets))
+        if full_sweep and t["main"] and (not got or (axis_codes and not axis_codes.issubset(got)) or len(got) < 3):
+            x0, y0, w, h = t["main"]
+            sweep = []
+            for frac in (0.5, 0.3, 0.7, 0.15, 0.85, 0.05, 0.95):
+                x = x0
+                while x <= x0 + w:
+                    sweep.append((x, y0 + h * frac))
+                    x += 4
+            visit(sweep[:max_moves])
+    except Exception:
+        pass
+    return snippets
+
+
+def capture(ctx, url: str, run_dir: Path, sweep: bool = True) -> Capture:
+    """Open the chart in a new tab of the signed-in context and collect everything."""
+    cap = Capture()
+    page = ctx.new_page()
+    page.set_viewport_size({"width": 1500, "height": 1100})
+    bodies: list = []
+
+    def on_resp(resp):
+        try:
+            ct = resp.headers.get("content-type", "")
+            if "json" in ct or resp.url.endswith(".json"):
+                bodies.append((resp.url, resp.json()))
+            elif "csv" in ct or "text/plain" in ct:
+                bodies.append((resp.url, {"text": resp.text()[:200000]}))
+        except Exception:
+            pass
+
+    page.on("response", on_resp)
+    try:
+        resp = page.goto(url, wait_until="domcontentloaded", timeout=90_000)
+        try:
+            page.wait_for_load_state("networkidle", timeout=25_000)
+        except Exception:
+            pass
+        page.wait_for_timeout(2500)
+        if resp is not None and "json" in (resp.headers.get("content-type", "")):
+            try:
+                cap.main_json = resp.json()
+            except Exception:
+                pass
+        cap.responses = [(u, b) for u, b in bodies if b is not cap.main_json]
+        cap.html = page.content()
+        probe = page.evaluate(PROBE_JS)
+        cap.libs, cap.elements = probe.get("libs") or [], probe.get("elements") or []
+        cap.scripts, cap.text = probe.get("scripts") or "", probe.get("text") or ""
+        try:
+            cap.screenshot = page.screenshot(path=str(run_dir / "chart_page.png"), full_page=True)
+        except Exception:
+            cap.screenshot = None
+        if sweep:
+            # point hovers always (they cross-check other sources); the slow area sweep only when exact
+            # sources did not already give the ID and every date code
+            cap.tooltips = hover_sweep(page, full_sweep=not extract(cap).complete)
+        # late network responses (charts that fetch on hover)
+        cap.responses = [(u, b) for u, b in bodies if b is not cap.main_json]
+    finally:
+        try:
+            page.close()
+        except Exception:
+            pass
+    return cap
