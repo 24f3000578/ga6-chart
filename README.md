@@ -3,4 +3,4 @@
 - `report.json`: assignment ID and whole-dollar revenue for each date code
 - `extract.txt`: the reproducible agent steps and the parsing script
 
-Assignment: `a914d61d7adf6083623b43d6`. Date codes: 4 (expected 12). Values came from: clicked readout. Generated 2026-12-18 21:16 UTC by an unattended agent in 24f3000578/ga6-chart.
+Assignment: `a914d61d7adf6083623b43d6`. Date codes: 12. Values came from: clicked readout + gemini gemini-3.5-flash-lite (gaps). Generated 2026-12-18 23:21 UTC by an unattended agent in 24f3000578/ga6-chart.

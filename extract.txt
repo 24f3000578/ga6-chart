@@ -20,7 +20,7 @@ Agent: ga6-watcher (Python + Playwright headless Chromium), running unattended o
    three in ONE commit with the GitHub Git trees API, and submit
    https://github.com/<owner>/<repo>/blob/<40-char commit sha>/report.json with "Submit and grade".
 
-This run: assignment a914d61d7adf6083623b43d6, 4 date codes (D02..D12), source: clicked readout, at 2026-12-18 21:16 UTC.
+This run: assignment a914d61d7adf6083623b43d6, 12 date codes (D01..D12), source: clicked readout + gemini gemini-3.5-flash-lite (gaps), at 2026-12-18 23:21 UTC.
 
 The parsing code used (ga6_watcher/chart.py) follows.
 
