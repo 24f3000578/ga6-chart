@@ -20,7 +20,7 @@ Agent: ga6-watcher (Python + Playwright headless Chromium), running unattended o
    three in ONE commit with the GitHub Git trees API, and submit
    https://github.com/<owner>/<repo>/blob/<40-char commit sha>/report.json with "Submit and grade".
 
-This run: assignment 29255ff00ff2f76b2f274013, 6 date codes (D01..D06), source: none + gemini gemini-3.5-flash-lite (gaps), at 2026-12-17 20:31 UTC.
+This run: assignment a914d61d7adf6083623b43d6, 12 date codes (D01..D12), source: clicked readout + clicked screenshots read by gemini gemini-3.5-flash-lite, at 2026-12-18 21:16 UTC.
 
 The parsing code used (ga6_watcher/chart.py) follows.
 
@@ -145,7 +145,7 @@ def pair_from_text(s: str) -> tuple[str, int] | None:
     dollar = [n for n in nums if n[2]]
     if len(dollar) == 1:
         return code, dollar[0][0]
-    if len(nums) == 1:
+    if len({n[0] for n in nums}) == 1:      # the same number repeated (text + attribute)
         return code, nums[0][0]
     return None
 
@@ -365,6 +365,42 @@ def values_from_tooltips(snippets: list[str]) -> dict[str, int]:
     return {c: max(v.items(), key=lambda kv: kv[1])[0] for c, v in votes.items()}
 
 
+HEXID = re.compile(r"\b[0-9a-fA-F]{12,}\b|\b[A-Za-z0-9_\-]*\d[A-Za-z0-9_\-]*[A-Za-z][A-Za-z0-9_\-]{10,}\b")
+
+
+def value_from_readout(code: str, text: str, ident: str | None = None) -> int | None:
+    """Exact value for `code` from the readout text shown after clicking it ('D01 · USD 35,212')."""
+    t = text or ""
+    if ident:
+        t = t.replace(ident, " ")
+    t = HEXID.sub(" ", t)
+    t = re.sub(r"\d{1,2}/\d{1,2}/\d{4}|\d{1,2}:\d{2}(?::\d{2})?", " ", t)   # dates, clock times
+    p = pair_from_text(t)
+    if p and p[0] == code:
+        return p[1]
+    # several codes on screen: take the number on the line holding this code
+    for line in t.splitlines():
+        if code in line:
+            q = pair_from_text(line)
+            if q and q[0] == code:
+                return q[1]
+    return None
+
+
+def values_from_clicks(clicks: list, ident: str | None = None) -> dict[str, int]:
+    out: dict[str, int] = {}
+    for c in clicks or []:
+        code = c.get("code")
+        if not code or code in out:
+            continue
+        for blob in (c.get("text", ""), c.get("extra", "")):
+            v = value_from_readout(code, blob, ident)
+            if v is not None:
+                out[code] = v
+                break
+    return out
+
+
 def codes_in_text(text: str) -> set[str]:
     return {norm_code("D" + m.group(1)) for m in CODE.finditer(text or "")}
 
@@ -386,6 +422,8 @@ class Capture:
     elements: list = field(default_factory=list)    # attrs
     tooltips: list = field(default_factory=list)
     screenshot: bytes | None = None
+    clicks: list = field(default_factory=list)      # [{"code", "text", "extra", "png"}] one per date clicked
+    all_codes: set = field(default_factory=set)     # every date code seen across all weeks / pages
 
 
 @dataclass
@@ -442,6 +480,9 @@ def extract(cap: Capture) -> Result:
     if v:
         cands.append(("hover tooltips", v))
     i = find_id_in_text(cap.text)
+    v = values_from_clicks(cap.clicks, i)
+    if v:
+        cands.insert(0, ("clicked readout", v))
     if i:
         ids.insert(0, ("visible text", i))   # the ID *shown* on the chart wins
     for e in cap.elements:
@@ -457,9 +498,11 @@ def extract(cap: Capture) -> Result:
     axis = codes_in_text(cap.text)
     if len(axis) >= 3:
         expected |= axis
+    expected |= set(cap.all_codes)
     # What a person sees in the tooltips is the ground truth: drop any source that contradicts it
     # (obfuscated or decoy arrays in scripts/JSON), allowing 1 dollar for rounding.
-    seen = next((v for s, v in cands if s == "hover tooltips"), None)
+    seen = next((v for s, v in cands if s == "clicked readout"), None) or \
+        next((v for s, v in cands if s == "hover tooltips"), None)
     if seen and len(seen) >= 2:
         def agrees(vals):
             shared = set(vals) & set(seen)
@@ -471,6 +514,8 @@ def extract(cap: Capture) -> Result:
     # most complete source wins; earlier (more trusted) source wins ties
     best_src, best = "", {}
     for src, vals in cands:
+        if src.startswith("rejected"):
+            continue
         if len(vals) > len(best):
             best_src, best = src, dict(vals)
     merged = dict(best)
@@ -606,6 +651,141 @@ def hover_sweep(page, max_moves: int = 2500, pause_ms: int = 60, full_sweep: boo
     return snippets
 
 
+MARK_READOUT_JS = r"""
+() => {
+  let best = null;
+  for (const e of document.querySelectorAll('body *')) {
+    if (['SCRIPT', 'STYLE'].includes(e.tagName)) continue;
+    const t = (e.innerText || '').trim();
+    if (/select a (point|bar|date)|click a (bar|point|date)/i.test(t) && t.length < 200 && (!best || t.length <= (best.innerText || '').trim().length)) best = e;
+  }
+  document.querySelectorAll('[aria-live], [role=status], output').forEach(e => e.setAttribute('data-ga6-live', '1'));
+  if (best) best.setAttribute('data-ga6-readout', '1');
+  return !!best;
+}
+"""
+
+READOUT_JS = r"""
+() => {
+  const pseudo = e => ['::before', '::after'].map(p => { try { const c = getComputedStyle(e, p).content;
+      return c && c !== 'none' && c !== 'normal' ? c.replace(/^["']|["']$/g, '') : ''; } catch (x) { return ''; } }).join(' ');
+  const dump = root => { const parts = []; if (!root) return '';
+    for (const e of [root, ...root.querySelectorAll('*')]) {
+      parts.push(pseudo(e));
+      for (const a of e.attributes) if (!/^(class|style|id|data-ga6)/.test(a.name)) parts.push(a.value.slice(0, 200));
+      if (e.tagName === 'INPUT' || e.tagName === 'OUTPUT') parts.push(e.value || '');
+    }
+    return parts.filter(Boolean).join(' '); };
+  const r = document.querySelector('[data-ga6-readout]');
+  const lives = [...document.querySelectorAll('[data-ga6-live]')];
+  const text = [r ? r.innerText : '', ...lives.map(l => l.innerText)].filter(Boolean).join('\n');
+  const extra = [r ? r.innerText + ' ' + dump(r) : '', ...lives.map(l => l.innerText + ' ' + dump(l))].join('\n');
+  return {text, extra: extra.slice(0, 4000), has: !!r};
+}
+"""
+
+WEEKS_JS = r"""
+() => [...document.querySelectorAll('select')].map((s, i) => ({i, label: (s.labels && s.labels[0] ? s.labels[0].innerText : '') + ' ' + (s.getAttribute('aria-label') || '') + ' ' + (s.name || '') + ' ' + (s.previousSibling ? s.previousSibling.textContent || '' : ''),
+   options: [...s.options].map(o => o.value)}))
+"""
+
+DATE_BUTTONS_JS = r"""
+() => { const out = [];
+  document.querySelectorAll('button, [role=button], a, li, span, div').forEach(e => {
+    const t = (e.innerText || '').trim();
+    if (/^D\d{1,3}$/.test(t) && e.offsetParent !== null && !out.some(o => o.t === t)) {
+      const r = e.getBoundingClientRect();
+      // prefer real controls over axis labels: buttons first
+      out.push({t, tag: e.tagName, x: r.left + r.width / 2, y: r.top + r.height / 2,
+                ctl: e.tagName === 'BUTTON' || e.getAttribute('role') === 'button' || e.tagName === 'A'});
+    }
+  });
+  const ctl = out.filter(o => o.ctl);
+  return ctl.length ? ctl : out; }
+"""
+
+PANEL_BOX_JS = r"""
+() => { const c = [...document.querySelectorAll('canvas, svg')].map(e => ({e, r: e.getBoundingClientRect()}))
+          .filter(o => o.r.width > 150 && o.r.height > 100).sort((a, b) => b.r.width * b.r.height - a.r.width * a.r.height)[0];
+  const ro = document.querySelector('[data-ga6-readout]');
+  const boxes = [c ? c.r : null, ro ? ro.getBoundingClientRect() : null].filter(Boolean);
+  if (!boxes.length) return null;
+  const x0 = Math.max(0, Math.min(...boxes.map(b => b.left)) - 10), y0 = Math.max(0, Math.min(...boxes.map(b => b.top)) - 10);
+  const x1 = Math.max(...boxes.map(b => b.right)) + 10, y1 = Math.max(...boxes.map(b => b.bottom)) + 10;
+  return {x: x0, y: y0, width: Math.min(x1, window.innerWidth) - x0, height: Math.min(y1, window.innerHeight) - y0}; }
+"""
+
+
+def click_every_date(page, run_dir: Path, budget_s: float = 150) -> tuple[list, set]:
+    """Select every week/page option, click every date control, and record what the readout shows.
+    Returns (clicks, all_codes). Each click keeps the readout text, hidden text (attributes, ::before/::after)
+    and a PNG of the chart + readout, so a vision model can read the exact number if the DOM has none."""
+    t_end = time.time() + budget_s
+    clicks: list = []
+    codes: set = set()
+    try:
+        page.evaluate(MARK_READOUT_JS)
+    except Exception:
+        pass
+    try:
+        selects = page.evaluate(WEEKS_JS)
+    except Exception:
+        selects = []
+    # the selector with several options (weeks); None = no selector, just the current view
+    groups: list = [(None, None)]
+    if selects:
+        sel = max(selects, key=lambda s: (bool(re.search(r"week|page|range", s["label"], re.I)), len(s["options"])))
+        if len(sel["options"]) > 1:
+            groups = [(sel["i"], v) for v in sel["options"]]
+    n = 0
+    for si, val in groups:
+        if time.time() > t_end:
+            break
+        if si is not None:
+            try:
+                page.locator("select").nth(si).select_option(val)
+                page.wait_for_timeout(600)
+                page.evaluate(MARK_READOUT_JS)
+            except Exception:
+                continue
+        try:
+            buttons = page.evaluate(DATE_BUTTONS_JS)
+        except Exception:
+            buttons = []
+        for b in buttons:
+            if time.time() > t_end:
+                break
+            code = norm_code(b["t"])
+            if not code:
+                continue
+            codes.add(code)
+            try:
+                loc = page.locator(f"{b['tag'].lower()}:text-is('{b['t']}')").first
+                loc.scroll_into_view_if_needed(timeout=3000)
+                loc.click(timeout=4000)
+            except Exception:
+                try:
+                    page.mouse.click(b["x"], b["y"])
+                except Exception:
+                    continue
+            page.wait_for_timeout(450)
+            try:
+                got = page.evaluate(READOUT_JS)
+            except Exception:
+                got = {"text": "", "extra": ""}
+            png = None
+            try:
+                box = page.evaluate(PANEL_BOX_JS)
+                n += 1
+                path = run_dir / f"click_{n:02d}_{code}.png"
+                png = page.screenshot(path=str(path), clip=box) if box and box["width"] > 20 else \
+                    page.screenshot(path=str(path))
+            except Exception:
+                png = None
+            clicks.append({"code": code, "text": got.get("text", ""), "extra": got.get("extra", ""), "png": png})
+    return clicks, codes
+
+
 def capture(ctx, url: str, run_dir: Path, sweep: bool = True) -> Capture:
     """Open the chart in a new tab of the signed-in context and collect everything."""
     cap = Capture()
@@ -645,10 +825,20 @@ def capture(ctx, url: str, run_dir: Path, sweep: bool = True) -> Capture:
             cap.screenshot = page.screenshot(path=str(run_dir / "chart_page.png"), full_page=True)
         except Exception:
             cap.screenshot = None
+        # v5: the exact value only shows after clicking a date (canvas charts); do every week
+        try:
+            cap.clicks, cap.all_codes = click_every_date(page, run_dir)
+        except Exception:
+            cap.clicks, cap.all_codes = [], set()
+        try:
+            cap.text = cap.text + "\n" + page.evaluate("() => document.body.innerText")
+        except Exception:
+            pass
         if sweep:
             # point hovers always (they cross-check other sources); the slow area sweep only when exact
             # sources did not already give the ID and every date code
-            cap.tooltips = hover_sweep(page, full_sweep=not extract(cap).complete)
+            shot_all = bool(cap.all_codes) and cap.all_codes <= {c["code"] for c in cap.clicks if c.get("png")}
+            cap.tooltips = hover_sweep(page, full_sweep=not extract(cap).complete and not shot_all)
         # late network responses (charts that fetch on hover)
         cap.responses = [(u, b) for u, b in bodies if b is not cap.main_json]
     finally:
