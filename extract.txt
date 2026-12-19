@@ -20,7 +20,7 @@ Agent: ga6-watcher (Python + Playwright headless Chromium), running unattended o
    three in ONE commit with the GitHub Git trees API, and submit
    https://github.com/<owner>/<repo>/blob/<40-char commit sha>/report.json with "Submit and grade".
 
-This run: assignment a914d61d7adf6083623b43d6, 12 date codes (D01..D12), source: clicked readout + gemini gemini-3.5-flash-lite (gaps), at 2026-12-18 23:21 UTC.
+This run: assignment 32ed0e78d2845814bcd538df, 12 date codes (D01..D12), source: clicked readout image (exact digits), at 2026-12-19 21:32 UTC.
 
 The parsing code used (ga6_watcher/chart.py) follows.
 
@@ -38,6 +38,8 @@ from __future__ import annotations
 
 import json
 import re
+
+from ga6_watcher import digits
 import time
 from dataclasses import dataclass, field
 from decimal import ROUND_HALF_UP, Decimal, InvalidOperation
@@ -368,9 +370,17 @@ def values_from_tooltips(snippets: list[str]) -> dict[str, int]:
 HEXID = re.compile(r"\b[0-9a-fA-F]{12,}\b|\b[A-Za-z0-9_\-]*\d[A-Za-z0-9_\-]*[A-Za-z][A-Za-z0-9_\-]{10,}\b")
 
 
+DATA_URI = re.compile(r"data:[\w/+.-]+;base64,[A-Za-z0-9+/=]*|\b[A-Za-z0-9+/]{16,}={0,2}")
+
+
+def clean_readout(text: str) -> str:
+    """v6: drop data: URIs and base64-looking runs, whose digits are not values (19 Dec: D02=2, D04=9...)."""
+    return DATA_URI.sub(" ", text or "")
+
+
 def value_from_readout(code: str, text: str, ident: str | None = None) -> int | None:
     """Exact value for `code` from the readout text shown after clicking it ('D01 · USD 35,212')."""
-    t = text or ""
+    t = clean_readout(text)
     if ident:
         t = t.replace(ident, " ")
     t = HEXID.sub(" ", t)
@@ -385,6 +395,31 @@ def value_from_readout(code: str, text: str, ident: str | None = None) -> int | 
             if q and q[0] == code:
                 return q[1]
     return None
+
+
+def value_from_click_image(c: dict) -> int | None:
+    """v6: exact digits from the readout's own image, else from the click screenshot's white readout box."""
+    for src in c.get("imgs") or []:
+        v = digits.read_data_url(src)
+        if v is not None:
+            return v
+    v = digits.read_data_url(c.get("extra", ""))
+    if v is not None:
+        return v
+    if c.get("png"):
+        return digits.read_screenshot(c["png"])
+    return None
+
+
+def values_from_click_images(clicks: list) -> dict[str, int]:
+    out: dict[str, int] = {}
+    for c in clicks or []:
+        code = c.get("code")
+        if code and code not in out:
+            v = value_from_click_image(c)
+            if v is not None:
+                out[code] = v
+    return out
 
 
 def values_from_clicks(clicks: list, ident: str | None = None) -> dict[str, int]:
@@ -483,6 +518,9 @@ def extract(cap: Capture) -> Result:
     v = values_from_clicks(cap.clicks, i)
     if v:
         cands.insert(0, ("clicked readout", v))
+    v = values_from_click_images(cap.clicks)
+    if v:
+        cands.insert(0, ("clicked readout image (exact digits)", v))
     if i:
         ids.insert(0, ("visible text", i))   # the ID *shown* on the chart wins
     for e in cap.elements:
@@ -501,7 +539,8 @@ def extract(cap: Capture) -> Result:
     expected |= set(cap.all_codes)
     # What a person sees in the tooltips is the ground truth: drop any source that contradicts it
     # (obfuscated or decoy arrays in scripts/JSON), allowing 1 dollar for rounding.
-    seen = next((v for s, v in cands if s == "clicked readout"), None) or \
+    seen = next((v for s, v in cands if s == "clicked readout image (exact digits)"), None) or \
+        next((v for s, v in cands if s == "clicked readout"), None) or \
         next((v for s, v in cands if s == "hover tooltips"), None)
     if seen and len(seen) >= 2:
         def agrees(vals):
@@ -680,7 +719,16 @@ READOUT_JS = r"""
   const lives = [...document.querySelectorAll('[data-ga6-live]')];
   const text = [r ? r.innerText : '', ...lives.map(l => l.innerText)].filter(Boolean).join('\n');
   const extra = [r ? r.innerText + ' ' + dump(r) : '', ...lives.map(l => l.innerText + ' ' + dump(l))].join('\n');
-  return {text, extra: extra.slice(0, 4000), has: !!r};
+  // v6: the value may be drawn as an image (19 Dec: a data: PNG of digits) -> hand over the full source
+  const imgs = [];
+  for (const root of [r, ...lives].filter(Boolean))
+    for (const e of [root, ...root.querySelectorAll('img, canvas')]) {
+      try {
+        if (e.tagName === 'IMG' && e.src && e.src.startsWith('data:image/png')) imgs.push(e.src.slice(0, 300000));
+        else if (e.tagName === 'CANVAS' && e.width * e.height < 200000) imgs.push(e.toDataURL('image/png'));
+      } catch (x) {}
+    }
+  return {text, extra: extra.slice(0, 4000), has: !!r, imgs};
 }
 """
 
@@ -782,7 +830,8 @@ def click_every_date(page, run_dir: Path, budget_s: float = 150) -> tuple[list, 
                     page.screenshot(path=str(path))
             except Exception:
                 png = None
-            clicks.append({"code": code, "text": got.get("text", ""), "extra": got.get("extra", ""), "png": png})
+            clicks.append({"code": code, "text": got.get("text", ""), "extra": got.get("extra", ""), "png": png,
+                           "imgs": got.get("imgs") or []})
     return clicks, codes
 
 
